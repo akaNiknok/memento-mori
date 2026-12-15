@@ -484,15 +484,16 @@ async function queryReply(env, query) {
   const res = await listTransactions(args, env);
   const label = [args.category, args.account, args.search, args.month || 'all time']
     .filter(Boolean).join(' · ');
-  return '⌕ *' + label + '*\n' + querySummary(res.transactions, res.total);
+  return '⌕ *' + label + '*\n' + querySummary(res.transactions, res.total, res.moved);
 }
+
+/** How many rows a query reply lists. The total and count come from SQL, not from these. */
+const QUERY_ROWS = 5;
 
 /** Parsed query object -> listTransactions args. */
 export function queryFilters(query) {
   const q = query || {};
-  // ponytail: one page. 500 rows is more than any single month; paginate only if an
-  // all-time query ever needs a total that big to be exact.
-  const args = { limit: 500 };
+  const args = { limit: QUERY_ROWS };
   if (q.month) args.month = tgMonthKey(q.month);
   if (q.category) args.category = q.category;
   if (q.account) args.account = q.account;
@@ -507,26 +508,19 @@ export function tgMonthKey(s) {
 }
 
 /**
- * Rows -> the reply body: total, count, and the most recent few. Amounts are summed
- * ABSOLUTE, and stay that way while the reports went sign-aware: this answers "how much
- * moved through this", so a refund is movement too, and a mixed Income+Expense filter
- * would otherwise net to a meaningless figure.
- *
- * A row on a SHARES account is skipped from the sum: its Amount is a share quantity, so
- * its 'Amount (PHP)' is a share count read as pesos. It still shows in the list and the
- * count — it happened — it just cannot be added to money.
+ * The newest rows, their count and `moved` -> the reply body. `moved` is the ABSOLUTE
+ * sum listTransactions takes over the WHOLE filtered set, and it stays absolute while the
+ * reports went sign-aware: this answers "how much moved through this", so a refund is
+ * movement too, and a mixed Income+Expense filter would otherwise net to a meaningless
+ * figure. Summing the rows here capped the total at one page (2026-12-15).
  */
-export function querySummary(rows, total) {
-  rows = rows || [];
-  const n = (total === undefined) ? rows.length : total;
+export function querySummary(rows, n, moved) {
   if (!n) return 'No matching transactions.';
-  const sum = rows.reduce((s, r) => String(r.Currency).toUpperCase() === 'SHARES'
-    ? s : s + Math.abs(Number(r['Amount (PHP)']) || 0), 0);
-  const lines = rows.slice(0, 5).map((r) =>
+  const lines = rows.slice(0, QUERY_ROWS).map((r) =>
     '› _' + String(r.Date).slice(0, 10) + '_ ' + r.Category +
     (r.Description ? ' — ' + r.Description : '') + ' `' + php(r['Amount (PHP)']) + '`');
   if (n > lines.length) lines.push('› _…' + (n - lines.length) + ' more_');
-  return '*' + php(sum) + '* across ' + n + ' tx\n' + lines.join('\n');
+  return '*' + php(moved) + '* across ' + n + ' tx\n' + lines.join('\n');
 }
 
 // ── balances ─────────────────────────────────────────────────────────────────

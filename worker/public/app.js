@@ -249,6 +249,9 @@ function cachedCall(key, loader, onData){
   // yanks you back to the screen you left.
   function emit(d){ if (gen === screenGen) onData(d); }
   if (cached){
+    // Last used goes last: saveCache keeps the LAST 12 keys, and by age alone a dozen
+    // filters pushed the Dashboard out of the offline copy.
+    delete S.cache[key]; S.cache[key] = cached;
     emit(cached.data);                    // instant paint from cache
     if (fresh(cached)) return Promise.resolve();
   }
@@ -283,7 +286,7 @@ function saveCache(){
   saveCache._t = setTimeout(function(){
     try{
       // ponytail: keep the last 12 keys — that's the entire eviction policy. Object
-      // key order is insertion order, and an evicted key just goes cold once.
+      // key order is insertion order, and cachedCall re-inserts a key on each use.
       var keys = Object.keys(S.cache).slice(-12), c = {};
       keys.forEach(function(k){ c[k] = S.cache[k]; });
       var boot = S.boot ? { data:S.boot, etag:S.bootEtag } : null;
@@ -3460,7 +3463,8 @@ function commitTx(o){
     S.tx.pendingEdits[o.t.ID]=patch;
     closeEditor(); toast('Updated','ok'); repaintTxList();
     gs('api_updateTransaction', patch)
-      .then(function(){ delete S.tx.pendingEdits[o.t.ID]; afterMutation(); })
+      .then(function(r){ if(r && r.warning) toast(r.warning,'err');   // the server used an old rate
+        delete S.tx.pendingEdits[o.t.ID]; afterMutation(); })
       .catch(function(e){ delete S.tx.pendingEdits[o.t.ID]; repaintTxList();
         toast('Update failed — reopening: '+(e.message||e),'err');
         o.reopen(Object.assign({},o.t,o.payload)); });
