@@ -83,7 +83,7 @@ npm run dev:seed
 npm run dev
 ```
 
-Open the address that `wrangler` shows. The local app skips the passphrase, and `worker/seed.sql` fills each screen. The bot and the email job need their secrets, so they do not operate locally. Run `npm test` for the 173 tests.
+Open the address that `wrangler` shows. The local app skips the passphrase, and `worker/seed.sql` fills each screen. The bot and the email job need their secrets, so they do not operate locally. Run `npm test` for the 176 tests.
 
 ## Architecture
 
@@ -151,7 +151,7 @@ Each lesson comes from a real failure or a real measurement.
 | Frontend | approximately 5 130 lines, no framework and no bundler |
 | Apps Script | approximately 400 lines in 3 files, mail and backup only |
 | Dependencies | none at runtime, one for development |
-| Tests | 173 tests operate offline with `npm test`, and 127 of them use a real SQLite database |
+| Tests | 176 tests operate offline with `npm test`, and 130 of them use a real SQLite database |
 | Releases | 87 tagged versions, each one from one merge |
 | Transactions | more than 1 200 |
 | Monthly cost | none |

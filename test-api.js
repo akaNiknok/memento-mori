@@ -69,7 +69,7 @@ function d1(db) {
   const env = {
     DB: d1(sqlite),
     // A fixed rate, so no test ever reaches the network. This is also the read path's
-    // real shape: fxRate() only fetches when the KV entry is cold.
+    // real shape: fx.js only fetches when the KV entry is cold.
     FX_CACHE: { get: async () => '50', put: async () => {} },
     TELEGRAM_USER_ID: '1'
   };
@@ -1450,7 +1450,7 @@ function d1(db) {
       assert.strictEqual(g.actualPhp, 340 * 50);
 
       // The row the bot's querySummary has to skip: shaped Currency 'Shares', with a
-      // peso figure that is really a share count. (The skip itself is in test.js.)
+      // peso figure that is really a share count. (The skip itself: "listTransactions.moved" below.)
       const sold = (await api.listTransactions({ account: 'ACME' }, env)).transactions
         .find((x) => x.ID === 'ac-s1');
       assert.strictEqual(sold.Currency, 'Shares');
@@ -2279,11 +2279,65 @@ function d1(db) {
       assert.strictEqual((await noNet(() => api.snapshotNetWorth(e))).netWorth, 200000);
     });
 
+    test('an outage asks the source once, and a stamped old rate names its day', async () => {
+      const { env: e } = ledger(), store = { 'last:fx:USD:PHP': '50 2026-12-01' };
+      e.FX_CACHE = kvOf(store);
+      const real = globalThis.fetch;
+      let calls = 0;
+      globalThis.fetch = async () => { calls++; throw new Error('source down'); };
+      try {
+        await api.getAccounts({}, e); await api.getAccounts({}, e);
+        assert.strictEqual(calls, 1, 'every read waited for the dead source');
+        const add = await api.createTransaction({ ID: 'o', Date: '2026-12-14', Category: 'Expense: Food', Account: 'Wise', Amount: 10 }, e);
+        assert.strictEqual(add.transaction.ExchangeRate, 50);
+        assert.match(add.warning, /used the rate of 2026-12-01/);
+        assert.match((await api.updateTransaction({ ID: 'o', ExchangeRate: '' }, e)).warning, /used the rate of 2026-12-01/);
+      } finally { globalThis.fetch = real; }
+      // The source is back: a live rate carries no warning and renews the stored one.
+      delete store['fx:USD:PHP'];
+      globalThis.fetch = async () => new Response('{"rates":{"PHP":51}}');
+      try {
+        const u = await api.updateTransaction({ ID: 'o', ExchangeRate: '' }, e);
+        assert.deepStrictEqual([u.transaction.ExchangeRate, u.warning], [51, undefined]);
+      } finally { globalThis.fetch = real; }
+      assert.strictEqual(store['last:fx:USD:PHP'], '51 ' + dbm.manilaToday());
+    });
+
     test('an account with no peso value stops the snapshot instead of counting as zero', async () => {
       const { q, env: e } = ledger();
       e.FX_CACHE = kvOf({});
       await assert.rejects(noNet(() => api.snapshotNetWorth(e)), /exchange rate for Wise/);
       assert.strictEqual(q.prepare('SELECT COUNT(*) n FROM nw_snapshots').get().n, 0, 'half a net worth was stored');
+    });
+
+    test('a share quoted in a currency with no rate stops the snapshot too', async () => {
+      const { q, env: e } = ledger();
+      e.FX_CACHE = kvOf({});
+      q.exec(`UPDATE accounts SET starting_balance_u = 0 WHERE id = 2; INSERT INTO account_types VALUES ('Shares','Asset');
+        INSERT INTO accounts (id,name,currency,subtype,symbol,starting_balance_u) VALUES (4,'VOO','SHARES','Shares','VOO',10000000);
+        INSERT INTO prices (symbol,price,currency,priced_at) VALUES ('VOO',500,'USD','2026-12-14')`);
+      await assert.rejects(noNet(() => api.snapshotNetWorth(e)), /exchange rate for VOO/);
+      q.exec('UPDATE accounts SET starting_balance_u = 0 WHERE id = 4');
+      assert.strictEqual((await noNet(() => api.snapshotNetWorth(e))).netWorth, 100000, 'zero shares are worth zero at any rate');
+    });
+
+    test('a close missed on the 1st is written by the next good run, once', async (t) => {
+      const { q, env: e } = ledger();
+      const at = (iso) => t.mock.timers.setTime(Date.parse(iso));
+      const nov = () => q.prepare("SELECT net_worth_u n FROM nw_snapshots WHERE month = '2026-Nov'").get().n / 1e6;
+      const spend = (ID, Date, Amount) => api.createTransaction({ ID, Date, Category: 'Expense: Food', Account: 'Maya', Amount }, e);
+      t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-29T22:00:00Z') });   // 06:00, 30 Nov, Manila
+      await api.snapshotNetWorth(e);
+      await spend('m30', '2026-11-30', 1000);
+      await spend('m01', '2026-12-01', 5);
+      assert.strictEqual(nov(), 200000);
+      at('2026-12-01T22:00:00Z');   // 2 Dec; the run on the 1st never landed
+      assert.deepStrictEqual(await api.snapshotNetWorth(e), { month: '2026-Dec', netWorth: 198995 });
+      assert.strictEqual(nov(), 199000, 'November kept the row that lacks its last day');
+      await spend('late', '2026-11-30', 7);
+      at('2026-12-02T22:00:00Z');
+      await api.snapshotNetWorth(e);
+      assert.strictEqual(nov(), 199000, 'a true close must not be written again');
     });
 
     test('the run on the 1st closes the month without the rows of the 1st', async (t) => {
@@ -2329,6 +2383,10 @@ function d1(db) {
       assert.strictEqual((await api.updateTransaction({ ID: 'p', ToAccount: 'Wise', ToAmount: 9 }, e)).transaction.ToAmount, 9);
       // Back to pesos with no ToAmount: one currency again, so both sides match.
       assert.strictEqual((await api.updateTransaction({ ID: 'p', ToAccount: 'BPI' }, e)).transaction.ToAmount, 500);
+      // The same, when it is the source that moved.
+      await mk('s', 'Wise', 'BPI', { Amount: 10, ToAmount: 570 });
+      const s = (await api.updateTransaction({ ID: 's', Account: 'Maya', Amount: 600 }, e)).transaction;
+      assert.deepStrictEqual([s.Amount, s.ToAmount, s.ExchangeRate], [600, 600, '']);
     });
 
     test('an account edit takes a thousands separator and refuses a non-number', async () => {

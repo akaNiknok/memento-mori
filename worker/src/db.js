@@ -248,7 +248,9 @@ export function shapeAccounts(refs, net, prices, fx) {
       const p = a.symbol ? prices[a.symbol] : null;
       // No price is only unknowable while shares are actually held: IBKR reports no
       // open position for a closed holding, and zero shares are worth zero at any price.
-      php = p ? q2(balanceNative * p.price * rate(p.currency)) : (balanceNative ? null : 0);
+      // A quote in a currency with no rate is the same unknown, never a worth of zero.
+      const r = p ? rate(p.currency) : 0;
+      php = r ? q2(balanceNative * p.price * r) : (balanceNative ? null : 0);
     } else {
       const r = rate(a.currency);
       php = r ? q2(balanceNative * r) : null;

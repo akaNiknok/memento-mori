@@ -3463,7 +3463,8 @@ function commitTx(o){
     S.tx.pendingEdits[o.t.ID]=patch;
     closeEditor(); toast('Updated','ok'); repaintTxList();
     gs('api_updateTransaction', patch)
-      .then(function(){ delete S.tx.pendingEdits[o.t.ID]; afterMutation(); })
+      .then(function(r){ if(r && r.warning) toast(r.warning,'err');   // the server used an old rate
+        delete S.tx.pendingEdits[o.t.ID]; afterMutation(); })
       .catch(function(e){ delete S.tx.pendingEdits[o.t.ID]; repaintTxList();
         toast('Update failed — reopening: '+(e.message||e),'err');
         o.reopen(Object.assign({},o.t,o.payload)); });

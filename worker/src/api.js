@@ -628,7 +628,25 @@ export async function snapshotNetWorth(env) {
   // convention as migrate/backfill-nw.js, which valued real month-ends.
   // The BALANCES stop at yesterday too: a salary logged before 06:00 on the 1st used to
   // land in the month it had just left (2026-12-15).
-  const day = manilaYesterday(), month = monthOf(day);
+  const day = manilaYesterday();
+  const out = await stampNetWorth(env, r, day);
+  // The run on the 1st can fail, and from the 2nd on the line above writes the new month:
+  // the close would stay a day short for good. A row taken before the 1st began in Manila
+  // (16:00 UTC the day before) is that case, so close it now, at today's prices. Only in
+  // the first week: after that those prices are further off than the missing day.
+  if (day.slice(8) <= '07') {
+    const ref = parseMonthKey(monthOf(day));
+    const last = new Date(Date.UTC(ref.y, ref.m, 0)).toISOString().slice(0, 10);
+    const short = await env.DB.prepare('SELECT 1 FROM nw_snapshots WHERE month = ? AND taken_at < ?')
+      .bind(monthOf(last), last + 'T16:00:00.000Z').first();
+    if (short) await stampNetWorth(env, r, last);
+  }
+  return out;
+}
+
+/** Net worth at the end of `day`, written as the row of that day's month. */
+async function stampNetWorth(env, r, day) {
+  const month = monthOf(day);
   const { accounts } = await accountsList(env, r, day);
   // An account with money and no peso value counts as ZERO in the totals. Refuse to store
   // that: yesterday's row stays, and runCron tells the owner which account it was.
@@ -1423,10 +1441,11 @@ export async function updateTransaction(args, env) {
   // Nor is it the way round the ToAmount rule: ₱500 to a peso account, pointed at a dollar
   // account, credited $500. Now in one currency, the destination takes the Amount.
   if (dst && args.ToAmount === undefined) {
-    const apart = curOf(acct) !== curOf(dst), dstMoved = curOf(dst) !== curOf({ currency: cur.ToCurrency });
-    if (apart && (dstMoved || (mirrored !== undefined && curOf(acct) !== curOf({ currency: cur.Currency }))))
+    const apart = curOf(acct) !== curOf(dst), dstMoved = curOf(dst) !== curOf({ currency: cur.ToCurrency }),
+          srcMoved = curOf(acct) !== curOf({ currency: cur.Currency });
+    if (apart && (dstMoved || (mirrored !== undefined && srcMoved)))
       throw needsToAmount(acct, dst);
-    if (!apart && dstMoved) patch.ToAmount = patch.Amount !== undefined ? patch.Amount : cur.Amount;
+    if (!apart && (dstMoved || srcMoved)) patch.ToAmount = patch.Amount !== undefined ? patch.Amount : cur.Amount;
   }
 
   const set = [], bind = [];
@@ -1447,16 +1466,20 @@ export async function updateTransaction(args, env) {
   // conversion, erasing its implied rate (bug audit, 2026-09-23).
   const amt = patch.Amount !== undefined ? patch.Amount : cur.Amount;
   const toAmt = patch.ToAmount !== undefined ? patch.ToAmount : cur.ToAmount;
+  let warning;
   const legMoved = ['Account', 'ToAccount', 'Amount', 'ToAmount'].some((k) => patch[k] !== undefined);
   if (args.ExchangeRate !== undefined || (acct && curOf(acct) !== String(cur.Currency).toUpperCase()) ||
       (dst && legMoved && impliedUsable(acct, dst, amt, toAmt, args.ExchangeRate))) {
     const fx = dst ? await impliedRate(env, acct, dst, amt, toAmt, args.ExchangeRate)
                    : await resolveRate(env, acct ? acct.currency : '', args.ExchangeRate);
     put('fx_rate', fx.blank ? null : fx.rate);
+    warning = fx.warning;
   }
 
   await env.DB.prepare('UPDATE transactions SET ' + set.join(', ') + ' WHERE id = ?').bind(...bind, args.ID).run();
-  return { status: 'success', message: 'Transaction updated.', transaction: await txById(env, r, args.ID) };
+  const out = { status: 'success', message: 'Transaction updated.', transaction: await txById(env, r, args.ID) };
+  if (warning) out.warning = warning;
+  return out;
 }
 
 export async function deleteTransaction(args, env) {

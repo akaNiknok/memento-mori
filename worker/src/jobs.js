@@ -317,8 +317,8 @@ export async function runCron(env, firstFailure) {
   // Snapshot AFTER prices so this month's net worth is stamped with fresh quotes — and
   // EVEN IF prices failed, on yesterday's quotes. The run on the 1st writes the previous
   // month's CLOSE, which the FI countdown and the bridge read; a flaky IBKR morning used
-  // to skip it, and a close skipped is gone for good (bug audit, 2026-09-23). Non-fatal
-  // on its own: a missed snapshot fills on the next daily run.
+  // to skip it (bug audit, 2026-09-23). Non-fatal on its own: the next daily run fills a
+  // missed snapshot, a missed close included (snapshotNetWorth).
   try {
     out.snapshot = await snapshotNetWorth(env);
     console.log('nw snapshot: ' + JSON.stringify(out.snapshot));
