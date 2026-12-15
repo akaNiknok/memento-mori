@@ -347,23 +347,14 @@ describe('Gmail courier watermark (vm)', () => {
                          'no Transfer: Internal in the ledger: pass through and let assertShape refuse');
     });
 
-    test('querySummary sums absolute PHP and caps the list', () => {
+    test('querySummary reports the SQL total and caps the list', () => {
       const rows = Array.from({ length: 7 }, (_, i) =>
         ({ Date: '2026-08-0' + (i + 1), Category: 'Food', 'Amount (PHP)': -10 }));
-      const s = tg.querySummary(rows, 7);
-      assert.ok(s.includes('₱70'), s);
-      assert.ok(s.includes('2 more'), s);
-      assert.strictEqual(tg.querySummary([], 0), 'No matching transactions.');
-    });
-
-    test('querySummary refuses to add a share quantity to money', () => {
-      // A sell leg's Amount is a QUANTITY, so its 'Amount (PHP)' is a share count read
-      // as pesos. The row still counts and still lists — it just cannot be summed.
-      const rows = [{ Date: '2026-06-10', Category: 'Investment: Growth', Currency: 'Shares', 'Amount (PHP)': 2 },
-                    { Date: '2026-06-11', Category: 'Food', Currency: 'PHP', 'Amount (PHP)': 40 }];
-      const s = tg.querySummary(rows, 2);
-      assert.ok(s.includes('₱40'), s);
-      assert.ok(s.includes('2 tx'), 'the trade still happened, so it still counts: ' + s);
+      // The total is the one SQL took over every match, never a sum of the rows in hand.
+      const s = tg.querySummary(rows, 600, 60000);
+      assert.ok(s.includes('₱60,000') && s.includes('600 tx'), s);
+      assert.ok(s.includes('595 more'), s);
+      assert.strictEqual(tg.querySummary([], 0, 0), 'No matching transactions.');
     });
   });
 
@@ -696,6 +687,10 @@ describe('Gmail courier watermark (vm)', () => {
       vm.createContext(app);
       vm.runInContext(fs.readFileSync(path.join(__dirname, 'worker', 'public', 'app.js'), 'utf8'), app, { filename: 'app.js' });
       assert.ok(app.SCREEN_FNS.admin, 'the Admin screen is not registered');
+      // saveCache keeps the last 12 keys, so a screen in use must move to the end.
+      ['dash', 'tx1', 'tx2'].forEach((k) => { app.S.cache[k] = { data: {}, etag: null, at: Date.now() }; });
+      app.cachedCall('dash', null, noop);
+      assert.deepStrictEqual([...Object.keys(app.S.cache)], ['tx1', 'tx2', 'dash']);
       // The shell's sync words: a queue always shows, offline wins over "Synced".
       assert.strictEqual(app.syncText(false, 0, 0, 0), 'Synced');
       assert.strictEqual(app.syncText(false, 0, 1000, 1000 + 30e3), 'Synced just now');

@@ -62,7 +62,7 @@ The `meta` table holds the settings that were script properties before. Change t
 | Key | Function |
 | --- | --- |
 | `monthly_income_php` | The income that the percentage budget targets use. |
-| `usd_php_fallback` | The exchange rate to use if the live rate is not available. |
+| `usd_php_fallback` | The exchange rate to use if the live rate is not available and the system has no earlier rate. |
 | `fire_real_return` | The return each year, as a percent, after inflation. The Summary countdown uses it. |
 | `owner_email` | It identifies the owner. |
 | `widget_accounts` | The 3 accounts that the balance widget shows, as a JSON list of names. Set it on the screen **Admin**, card **iPhone balance widget**. |
@@ -255,8 +255,17 @@ The code and the database do not go back together. Undo the code first.
 ### How to recover the data
 
 1. **D1 Time Travel.** It restores the database to a time in the last 7 days: `npx wrangler d1 time-travel restore memento-mori --timestamp=<ISO time>`.
-2. **The backup file.** It holds every table as JSON, from the last night. Drive keeps the earlier versions of the file.
+2. **The backup file.** It holds every table as JSON, from the last night. Drive keeps the earlier versions of the file. Use the procedure below.
 3. **The Admin screen.** Each table has an **Export CSV** button.
+
+**To restore the backup file.** The procedure replaces all the rows of each table in the file.
+
+1. Download **Memento Mori Backup.json** from Google Drive. Put it in a folder outside the repository.
+2. Run `node migrate/restore.js "<path of the file>"`. It writes a `.sql` file adjacent to the backup, and it shows the number of rows in each table.
+3. Open the folder `worker`. Load the file into the local database first: `npx wrangler d1 migrations apply memento-mori --local`, then `npx wrangler d1 execute memento-mori --local --file="<path of the .sql file>"`.
+4. Run `npm run dev` and examine the balances.
+5. Load the file into the live database: `npx wrangler d1 execute memento-mori --remote --file="<path of the .sql file>"`. For a new database, apply the migrations with `--remote` first.
+6. Delete the two files. They hold real financial data.
 
 ## Fault isolation
 
@@ -284,6 +293,7 @@ The code and the database do not go back together. Undo the code first.
 | The price job says "blocked before IBKR answered". | An edge between the Worker and IBKR refused the request. IBKR never saw it, so no token and no query is at fault. The reply body names the edge, for example "403 error code: 1000" or "530 error code: 1016". The job tries again at 09:00 by itself. You get this message only when the 06:00 and 09:00 tries both fail. Do nothing the first time. Examine the IBKR system status page if the message arrives on two days. |
 | The share values are 0 or absent. | The Telegram message from the price job. It names the IBKR error code, and it states the repair for a code that needs a person. A code that IBKR clears by itself is retried for 40 seconds first, so one message is one real fault. Then the `symbol` column of the account on the Admin screen. |
 | A balance in pesos is absent, but the native balance is correct. | The exchange rate. Examine `usd_php_fallback` in the `meta` table. |
+| The bot sends "net-worth snapshot failed" and "No price or exchange rate for" an account. | The system cannot give that account a value in pesos, so it does not store an incorrect net worth. The snapshot of the day before stays. For a foreign currency, set `usd_php_fallback`. For shares, examine the `symbol` column of the account and the price job. |
 | A change is not in the live system. | Nobody merged the release pull request. `npm run release` only opens it. The merge into `main` deploys. |
 
 **Free plan limits.** Cloudflare permits 100 000 Worker requests each day, 5 GB in D1, 5 million read rows and 100 000 written rows each day, and 5 cron triggers. The static files do not count. Apps Script gives approximately 90 minutes of trigger time each day, and the mail courier uses 6 to 10 percent. Gemini has a limit for each key.

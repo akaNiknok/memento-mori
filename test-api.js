@@ -750,7 +750,7 @@ function d1(db) {
   await describe('Bulk', () => {
     test('bulk update and delete report what they skipped', async () => {
       const u = await api.bulkUpdateTransactions(
-        { ids: ['t1', 'nope'], patch: { Category: 'Expense: Food', Description: 'bulk' } }, env);
+        { ids: ['t1', 'nope'], patch: { Category: 'Expense: Food' } }, env);
       assert.strictEqual(u.updated, 1);
       assert.deepStrictEqual(u.skipped, ['nope']);
       const d = await api.bulkDeleteTransactions({ ids: ['t3', 'nope'] }, env);
@@ -820,7 +820,7 @@ function d1(db) {
                                                 Account: 'Maya', ToAccount: 'IBKR', Amount: 100, ToAmount: 0 }, env),
                            /ToAmount must not be zero/);
       await assert.rejects(api.updateTransaction({ ID: 'rf-1', Amount: 0 }, env), /must not be zero/);
-      await assert.rejects(api.bulkUpdateTransactions({ ids: ['rf-1'], patch: { Amount: 0 } }, env), /must not be zero/);
+      await assert.rejects(api.bulkUpdateTransactions({ ids: ['rf-1'], patch: { Amount: 5 } }, env), /cannot change Amount/);
     });
 
     test('a transfer that lands in pesos stamps the rate it actually realised', async () => {
@@ -2094,13 +2094,15 @@ function d1(db) {
       assert.strictEqual(fxOf('ba-5'), null);
     });
 
-    test('a bulk reassign re-stamps only the rows whose currency changes', async () => {
+    test('a bulk reassign keeps the stamped rate, and one bad row stops them all', async () => {
       await api.createTransaction({ ID: 'ba-6', Date: '2026-03-12', Category: 'Expense: Food', Account: 'Wise', Amount: 10 }, env);
       await api.createTransaction({ ID: 'ba-7', Date: '2026-03-12', Category: 'Expense: Food', Account: 'Maya', Amount: 10 }, env);
-      // Moving a peso row onto a dollar account must restate its amount (below).
-      await api.bulkUpdateTransactions({ ids: ['ba-6', 'ba-7'], patch: { Account: 'Wise Two', Amount: 10 } }, at(58));
+      await assert.rejects(api.bulkUpdateTransactions({ ids: ['ba-6', 'ba-7'], patch: { Account: 'Wise Two' } }, at(58)), /enter the amount in USD/);
+      assert.strictEqual((await api.listTransactions({ id: 'ba-6' }, env)).transactions[0].Account, 'Wise');
+      await api.bulkUpdateTransactions({ ids: ['ba-6'], patch: { Account: 'Wise Two', Date: '2026-03-13' } }, at(58));
+      const row = (await api.listTransactions({ id: 'ba-6' }, env)).transactions[0];
+      assert.deepStrictEqual([row.Account, row.Date], ['Wise Two', '2026-03-13']);
       assert.strictEqual(fxOf('ba-6'), 50, 'dollars to dollars must keep the stamped rate');
-      assert.strictEqual(fxOf('ba-7'), 58, 'pesos to dollars takes the rate of the day');
     });
 
     test('a move to another currency must restate the amount', async () => {
@@ -2124,7 +2126,8 @@ function d1(db) {
 
     test('no edit can make a transfer to itself', async () => {
       await assert.rejects(api.updateTransaction({ ID: 'ba-4', ToAccount: 'Wise' }, env), /must differ/);
-      await assert.rejects(api.bulkUpdateTransactions({ ids: ['ba-4'], patch: { Account: 'Maya', Amount: 100 } }, env), /must differ/);
+      await api.createTransfer({ ID: 'xs-1', Date: '2026-03-11', Category: 'Investment: Growth', Account: 'Wise', ToAccount: 'Wise Two', Amount: 10 }, env);
+      await assert.rejects(api.bulkUpdateTransactions({ ids: ['xs-1'], patch: { Account: 'Wise Two' } }, env), /must differ/);
     });
 
     test('a money cell takes a thousands separator instead of clearing itself', async () => {
@@ -2238,6 +2241,122 @@ function d1(db) {
       } finally { globalThis.fetch = real; }
       const maya = (await api.getAccounts({}, env)).accounts.find((a) => a.name === 'Maya');
       assert.ok(sent[0].includes('New balance') && sent[0].includes(tgMod.balanceLine(maya)), sent[0]);
+    });
+  });
+
+  // ── the 2026-12-15 audit ───────────────────────────────────────────────────
+  // A database of its own: these move the clock, kill the rate source and wipe tables.
+  await describe('Audit fixes, 2026-12-15', () => {
+    const migrated = () => {
+      const q = new DatabaseSync(':memory:'), dir = path.join(__dirname, 'worker', 'migrations');
+      fs.readdirSync(dir).filter((f) => f.endsWith('.sql')).sort()
+        .forEach((f) => q.exec(fs.readFileSync(path.join(dir, f), 'utf8')));
+      return q;
+    };
+    const ledger = () => {
+      const q = migrated();
+      q.exec(`INSERT INTO account_types VALUES ('Savings','Asset');
+        INSERT INTO accounts (id,name,currency,subtype,starting_balance_u) VALUES
+          (1,'Maya','PHP','Savings',100000000000),(2,'Wise','USD','Savings',2000000000),(3,'BPI','PHP','Savings',0);
+        INSERT INTO categories (id,name,type,segment) VALUES (1,'Income: Salary','Income','Income'),
+          (2,'Expense: Food','Expense','Essentials'),(3,'Transfer: Internal','Transfer',NULL);`);
+      return { q, env: Object.assign({}, env, { DB: d1(q) }) };
+    };
+    const kvOf = (store) => ({ get: async (k) => store[k] ?? null, put: async (k, v) => { store[k] = v; } });
+    const noNet = async (fn) => {
+      const real = globalThis.fetch;
+      globalThis.fetch = async () => { throw new Error('source down'); };
+      try { return await fn(); } finally { globalThis.fetch = real; }
+    };
+
+    test('with the rate source down, the last good rate stands in', async () => {
+      const { env: e } = ledger(), store = {};
+      e.FX_CACHE = kvOf(store);
+      const real = globalThis.fetch;
+      globalThis.fetch = async () => new Response('{"rates":{"PHP":50}}');
+      try { await api.getAccounts({}, e); } finally { globalThis.fetch = real; }
+      delete store['fx:USD:PHP'];   // the 6-hour entry expires
+      assert.strictEqual((await noNet(() => api.snapshotNetWorth(e))).netWorth, 200000);
+    });
+
+    test('an account with no peso value stops the snapshot instead of counting as zero', async () => {
+      const { q, env: e } = ledger();
+      e.FX_CACHE = kvOf({});
+      await assert.rejects(noNet(() => api.snapshotNetWorth(e)), /exchange rate for Wise/);
+      assert.strictEqual(q.prepare('SELECT COUNT(*) n FROM nw_snapshots').get().n, 0, 'half a net worth was stored');
+    });
+
+    test('the run on the 1st closes the month without the rows of the 1st', async (t) => {
+      const { env: e } = ledger();
+      t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-30T22:00:00Z') });   // 06:00, 1 Dec, Manila
+      await api.createTransaction({ ID: 'n30', Date: '2026-11-30', Category: 'Expense: Food', Account: 'Maya', Amount: 1000 }, e);
+      await api.createTransaction({ ID: 'd1', Date: '2026-12-01', Category: 'Income: Salary', Account: 'Maya', Amount: 47200 }, e);
+      assert.deepStrictEqual(await api.snapshotNetWorth(e), { month: '2026-Nov', netWorth: 199000 });
+      const b = (await api.getDashboard({ month: '2026-Dec' }, e)).bridge;
+      assert.deepStrictEqual([b.savings, b.residual], [47200, 0]);
+    });
+
+    test('listTransactions.moved sums every match, and skips a share quantity', async () => {
+      const { q, env: e } = ledger();
+      const ins = q.prepare('INSERT INTO transactions (id,date,category_id,account_id,amount_u) VALUES (?,?,2,1,?)');
+      for (let i = 0; i < 600; i++) ins.run('r' + i, '2026-10-01', i % 2 ? 100e6 : -100e6);
+      const r = await api.listTransactions(tgMod.queryFilters({ category: 'Expense: Food' }), e);
+      assert.deepStrictEqual([r.total, r.moved, r.transactions.length], [600, 60000, 5]);
+      q.exec("INSERT INTO account_types VALUES ('Shares','Asset'); INSERT INTO accounts (id,name,currency,subtype) VALUES (4,'VOO','SHARES','Shares')");
+      await api.createTransfer({ ID: 'sell', Date: '2026-10-02', Category: 'Transfer: Internal', Account: 'VOO', ToAccount: 'Wise', Amount: 2, ToAmount: 900 }, e);
+      const s = await api.listTransactions({ account: 'VOO' }, e);
+      assert.deepStrictEqual([s.total, s.moved], [1, 0], '2 shares were added as 2 pesos');
+    });
+
+    test('an unknown type or segment is an error, and % in a search is text', async () => {
+      const { env: e } = ledger();
+      const add = (ID, Description) => api.createTransaction({ ID, Date: '2026-10-01', Category: 'Expense: Food', Account: 'Maya', Amount: 5, Description }, e);
+      await add('a', 'Lunch 50% off'); await add('b', 'Lunch 500 off');
+      const n = async (f) => (await api.listTransactions(f, e)).total;
+      await assert.rejects(n({ segment: 'Essential' }), /Unknown segment/);
+      await assert.rejects(n({ notType: 'Transfers' }), /Unknown type/);
+      assert.strictEqual(await n({ type: 'expense', segment: 'essentials' }), 2, 'case is not a typo');
+      assert.strictEqual(await n({ search: '50% off' }), 1);
+      assert.strictEqual(await n({ search: 'n_h' }), 0);
+    });
+
+    test('a transfer pointed at another currency needs its ToAmount', async () => {
+      const { env: e } = ledger();
+      const mk = (ID, a, b, extra) => api.createTransfer(Object.assign({ ID, Date: '2026-10-01', Category: 'Transfer: Internal', Account: a, ToAccount: b }, extra), e);
+      await mk('p', 'Maya', 'BPI', { Amount: 500 });
+      await assert.rejects(api.updateTransaction({ ID: 'p', ToAccount: 'Wise' }, e), /PHP to USD needs ToAmount/);
+      await assert.rejects(api.updateTransaction({ ID: 'p', Account: 'Wise', Amount: 10 }, e), /USD to PHP needs ToAmount/);
+      assert.strictEqual((await api.updateTransaction({ ID: 'p', ToAccount: 'Wise', ToAmount: 9 }, e)).transaction.ToAmount, 9);
+      // Back to pesos with no ToAmount: one currency again, so both sides match.
+      assert.strictEqual((await api.updateTransaction({ ID: 'p', ToAccount: 'BPI' }, e)).transaction.ToAmount, 500);
+    });
+
+    test('an account edit takes a thousands separator and refuses a non-number', async () => {
+      const { q, env: e } = ledger();
+      const limit = () => q.prepare('SELECT credit_limit_u c FROM accounts WHERE id = 1').get().c;
+      await api.updateAccount({ Name: 'Maya', 'Credit Limit': '10,000' }, e);
+      assert.strictEqual(limit(), 10000e6);
+      await assert.rejects(api.updateAccount({ Name: 'Maya', 'Credit Limit': 'abc' }, e), /must be a number/);
+      await api.updateAccount({ Name: 'Maya', 'Credit Limit': '' }, e);
+      assert.strictEqual(limit(), null);
+    });
+
+    test('a backup restores to the same database', async () => {
+      const { toSql } = require('./migrate/restore.js');
+      const q = migrated();
+      q.exec(fs.readFileSync(path.join(__dirname, 'worker', 'seed.sql'), 'utf8'));
+      q.prepare('UPDATE transactions SET description = ? WHERE rowid = 1').run("Tita's; -- \n\"lunch\" ₱");
+      q.exec("INSERT INTO email_quotes (message_id, quote) VALUES ('0123', 'it''s')");
+      // Through JSON, as the Drive file is.
+      const dump = async (db) => JSON.parse(JSON.stringify((await api.getExportAll({}, { DB: d1(db) })).tables));
+      const before = await dump(q), target = migrated();
+      target.exec(toSql(before));
+      assert.deepStrictEqual(await dump(target), before);
+      target.exec(toSql(before));   // it replaces, so a second run changes nothing
+      assert.deepStrictEqual(await dump(target), before);
+      assert.throws(() => toSql(Object.assign({ extra: [] }, before)), /does not know/);
+      const { meta, ...partial } = before;
+      assert.throws(() => toSql(partial), /has no table meta/);
     });
   });
 })().catch((err) => { console.error(err); process.exit(1); });

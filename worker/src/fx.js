@@ -4,7 +4,8 @@
  * Policy is unchanged: a transaction's fx_rate is a STATIC value stamped once at
  * write time and never recomputed, so history never reprices. Read paths ask for a
  * live rate, but "live" means "the 6-hour KV entry", so a page load costs a network
- * hop at most four times a day.
+ * hop at most four times a day. A second KV entry with no expiry holds the LAST GOOD
+ * rate, for when the source is down.
  *
  * Own module rather than living in jobs.js (as the migration plan sketched) purely
  * to keep the import graph a DAG: api.js and jobs.js both need rates, and jobs.js
@@ -23,25 +24,29 @@ const SOURCE = 'https://open.er-api.com/v6/latest/';   // free, no key
 export async function fxRate(env, from) {
   const cur = String(from || '').toUpperCase();
   if (!cur || cur === BASE_CURRENCY) return 1;
-  const key = 'fx:' + cur + ':' + BASE_CURRENCY;
+  const key = 'fx:' + cur + ':' + BASE_CURRENCY, lastKey = 'last:' + key;
   const kv = env.FX_CACHE;
   if (kv) {
     const hit = await kv.get(key);
     if (hit) return parseFloat(hit) || 0;
   }
   try {
-    const res = await fetch(SOURCE + encodeURIComponent(cur));
+    const res = await fetch(SOURCE + encodeURIComponent(cur), { signal: AbortSignal.timeout(5000) });
     if (res.ok) {
       const data = await res.json();
       const rate = data && data.rates ? data.rates[BASE_CURRENCY] : 0;
       if (rate) {
-        if (kv) await kv.put(key, String(rate), { expirationTtl: TTL });
+        if (kv) await Promise.all([kv.put(key, String(rate), { expirationTtl: TTL }), kv.put(lastKey, String(rate))]);
         return rate;
       }
     }
   } catch (err) {
     console.warn('fxRate ' + cur + ' failed: ' + err);
   }
+  // The source is down: yesterday's rate is close, and no rate at all made every dollar
+  // account count as zero in the net-worth snapshot (2026-12-15).
+  const last = kv ? parseFloat(await kv.get(lastKey)) : 0;
+  if (last) return last;
   // Only USD has a configured fallback — it is the only foreign currency the
   // tracker actually holds, and a made-up rate for anything else would be worse
   // than a visible null balance.
@@ -64,7 +69,7 @@ export async function fxMap(env, currencies) {
  *      treats as 1), whatever the caller sent
  *   2. caller override, used as given
  *   3. live rate
- *   4. USD_PHP_FALLBACK (now meta.usd_php_fallback)
+ *   4. the last good rate, then USD_PHP_FALLBACK (now meta.usd_php_fallback)
  *   5. blank + a warning, and the caller decides
  */
 export async function resolveRate(env, currency, override) {

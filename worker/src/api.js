@@ -28,7 +28,7 @@ import {
   refs, deltas, latestPrices, shapeAccounts, shapeTx, metaGet, metaAll, metaSet,
   toU, fromU, q2, parseDate, parsePeriod, parseMonthKey,
   monthKey, monthOf, shiftMonth, periodMonths, manilaMonth, manilaToday, manilaYesterday, BASE_CURRENCY,
-  isInvestedNetWorth, isPulseAcct, isSharesAcct, NOT_SHARES_SRC, resolveAccount, resolveCategory
+  isInvestedNetWorth, isPulseAcct, isSharesAcct, NOT_SHARES_SRC, nameKey, resolveAccount, resolveCategory
 } from './db.js';
 import { fxMap, resolveRate } from './fx.js';
 import { parse } from './gemini.js';
@@ -120,9 +120,10 @@ async function txById(env, r, id) {
   return row ? shapeTx(row, r) : null;
 }
 
-/** Accounts + the FX map they were priced with — the basis of four screens. */
-async function accountsList(env, r) {
-  const [net, prices] = await Promise.all([deltas(env, r), latestPrices(env)]);
+/** Accounts + the FX map they were priced with — the basis of four screens. `asOf`
+ * ('yyyy-MM-dd') leaves out every later row; the rates and prices are the current ones. */
+async function accountsList(env, r, asOf) {
+  const [net, prices] = await Promise.all([deltas(env, r, asOf), latestPrices(env)]);
   // USD is always resolved even when no account holds it: getDashboard reuses this map
   // for the budget bars, and a USD-capped target must not go null there while the
   // Budgets screen (which asks for USD explicitly) shows a figure.
@@ -368,6 +369,9 @@ async function getRecurring(args, env) {
 }
 
 const TX_SOURCES = ['tg', 'gm', 'ui', 'interest'];   // id prefixes; see telegram.js logItems and app.js gs()
+const TX_TYPES = ['Income', 'Expense', 'Transfer'];
+/** The entry of `names` that matches `v` whatever its case, or undefined. */
+const oneOf = (names, v) => names.find((n) => n && nameKey(n) === nameKey(v));
 export async function listTransactions(args, env) {
   const r = await refs(env);
   const where = ['1 = 1'], bind = [];
@@ -395,11 +399,21 @@ export async function listTransactions(args, env) {
       if (!c) throw new Error('Unknown category: ' + arg('category') + '. get_categories lists them.');
       put('t.category_id = ?', c.id);
     }
-    if (arg('segment')) put('c.segment = ?', String(arg('segment')));
-    if (arg('type')) put('c.type = ?', String(arg('type')));
+    if (arg('segment')) {
+      const s = oneOf(r.categories.map((c) => c.segment), arg('segment'));
+      if (!s) throw new Error('Unknown segment: ' + arg('segment'));
+      put('c.segment = ?', s);
+    }
+    if (arg('type')) {
+      const ty = oneOf(TX_TYPES, arg('type'));
+      if (!ty) throw new Error('Unknown type: ' + arg('type') + '. Use ' + TX_TYPES.join(', ') + '.');
+      put('c.type = ?', ty);
+    }
     // The v1 haystack was Description + " " + Category, matched as one string — keep it
     // concatenated so a term spanning the two still matches. LIKE is ASCII-case-insensitive.
-    if (arg('search')) put("(COALESCE(t.description,'') || ' ' || c.name) LIKE ?", '%' + String(arg('search')) + '%');
+    // % and _ are escaped: typed in a search they are text, not wildcards.
+    if (arg('search')) put("(COALESCE(t.description,'') || ' ' || c.name) LIKE ? ESCAPE '\\'",
+                           '%' + String(arg('search')).replace(/[\\%_]/g, '\\$&') + '%');
     // Where a row came from is its id prefix; anything else is legacy (sheet-era ids).
     if (arg('source')) {
       const src = String(arg('source'));
@@ -426,14 +440,18 @@ export async function listTransactions(args, env) {
   const [cnt, page] = await env.DB.batch([
     // net = income − expense over the WHOLE filtered set, not the page: the Activity
     // header's "N results · ₱X". Transfers move money, they do not add or spend it.
+    // moved = the absolute sum, transfers included, for the bot's reply. A sell leg's
+    // amount is a share quantity, so NOT_SHARES_SRC keeps it out.
     env.DB.prepare("SELECT COUNT(*) AS n, SUM(CASE c.type WHEN 'Income' THEN t.amount_php_u " +
-                   "WHEN 'Expense' THEN -t.amount_php_u ELSE 0 END) AS net" + from).bind(...bind),
+                   "WHEN 'Expense' THEN -t.amount_php_u ELSE 0 END) AS net, " +
+                   'SUM(CASE WHEN ' + NOT_SHARES_SRC + ' THEN ABS(t.amount_php_u) ELSE 0 END) AS moved' + from).bind(...bind),
     env.DB.prepare('SELECT t.*' + from + ' ORDER BY t.date DESC, t.rowid DESC LIMIT ? OFFSET ?')
       .bind(...bind, limit, offset)
   ]);
   return {
     status: 'success',
-    total: cnt.results[0].n, net: fromU(cnt.results[0].net || 0), offset, limit,
+    total: cnt.results[0].n, net: fromU(cnt.results[0].net || 0),
+    moved: fromU(cnt.results[0].moved || 0), offset, limit,
     transactions: page.results.map((row) => shapeTx(row, r))
   };
 }
@@ -453,8 +471,11 @@ export async function listTransactions(args, env) {
  */
 async function budgetsPayload(env, monthArg, fx) {
   const ref = parseMonthKey(monthArg) || parseMonthKey(manilaMonth());
-  const rows = (await env.DB.prepare('SELECT * FROM budgets ORDER BY id').all()).results;
-  const incomePhp = Number(await metaGet(env, 'monthly_income_php', '0')) || 0;
+  const [{ results: rows }, income] = await Promise.all([
+    env.DB.prepare('SELECT * FROM budgets ORDER BY id').all(),
+    metaGet(env, 'monthly_income_php', '0')
+  ]);
+  const incomePhp = Number(income) || 0;
   const usd = fx.USD || null;
 
   const needed = new Set();
@@ -600,14 +621,20 @@ const isReceivable = (a) => /receivable/i.test(String(a.subtype || ''));
  * a closed month's snapshot never changes. */
 export async function snapshotNetWorth(env) {
   const r = await refs(env);
-  const { accounts } = await accountsList(env, r);
-  const t = netWorthTotals(accounts);
   // Yesterday's month, not today's. The cron runs 06:00 Manila, so the last run INSIDE
   // a month happens on its last day and would close the month without that day's
   // activity; the run on the 1st now writes the previous month's TRUE close. Days 2..n
   // still refresh the current month, so nothing else about the upsert changes. Same
   // convention as migrate/backfill-nw.js, which valued real month-ends.
-  const month = monthOf(manilaYesterday());
+  // The BALANCES stop at yesterday too: a salary logged before 06:00 on the 1st used to
+  // land in the month it had just left (2026-12-15).
+  const day = manilaYesterday(), month = monthOf(day);
+  const { accounts } = await accountsList(env, r, day);
+  // An account with money and no peso value counts as ZERO in the totals. Refuse to store
+  // that: yesterday's row stays, and runCron tells the owner which account it was.
+  const blind = accounts.filter((a) => a.balancePhp === null && a.balanceNative);
+  if (blind.length) throw new Error('No price or exchange rate for ' + blind.map((a) => a.name).join(', ') + '.');
+  const t = netWorthTotals(accounts);
   await env.DB.prepare(
     'INSERT INTO nw_snapshots (month, net_worth_u, assets_u, liabilities_u, shares_u, taken_at) ' +
     'VALUES (?,?,?,?,?,?) ON CONFLICT(month) DO UPDATE SET net_worth_u = excluded.net_worth_u, ' +
@@ -626,7 +653,6 @@ export async function getDashboard(args, env, pre) {
   const r = pre ? pre.r : await refs(env);
   const { accounts, fx } = pre || await accountsList(env, r);
   const totals = netWorthTotals(accounts);
-  const bud = await budgetsPayload(env, month, fx);
 
   // Chart window, client-chosen (6 on a phone, 12 on a big screen, 24 on request).
   // Clamped because every key becomes a bound parameter in two queries below.
@@ -647,7 +673,7 @@ export async function getDashboard(args, env, pre) {
   const closeDay = new Date(Date.UTC(now.y, now.m, 0)).toISOString().slice(0, 10);
   const live = month === manilaMonth();
 
-  const [[spend, flow, recent, snaps, closed, lastSnap], fireReturn, netAtClose] = await Promise.all([
+  const [[spend, flow, recent, snaps, closed, lastSnap], fireReturn, netAtClose, bud] = await Promise.all([
     env.DB.batch([
       env.DB.prepare(
         // Single quotes only: SQLite reads "" as an identifier, not an empty string.
@@ -674,7 +700,8 @@ export async function getDashboard(args, env, pre) {
       env.DB.prepare('SELECT net_worth_u FROM nw_snapshots WHERE month = ?').bind(closedKeys[0])
     ]),
     metaGet(env, 'fire_real_return', '5'),
-    deltas(env, r, closeDay)
+    deltas(env, r, closeDay),
+    budgetsPayload(env, month, fx)
   ]);
 
   const spendBySegment = {}, spendByCategory = {};
@@ -1321,8 +1348,7 @@ export async function createTransfer(args, env) {
   // stamped rate of 1. Quick add did exactly that for "100 wise to bpi" (bug audit,
   // 2026-09-23). Refuse it — only the sender knows what arrived.
   if (!given && curOf(acct) !== curOf(to))
-    throw new Error('A transfer from ' + acct.currency + ' to ' + to.currency +
-                    ' needs ToAmount (the amount that arrived).');
+    throw needsToAmount(acct, to);
   // Number, not parseFloat: parseFloat("5,600") is 5, and would be stored as such.
   const toAmount = given ? Number(args.ToAmount) : Number(args.Amount);
   assertNonZero('ToAmount', given ? args.ToAmount : args.Amount);
@@ -1341,6 +1367,9 @@ export async function createTransfer(args, env) {
   if (fx.warning || dup) out.warning = [fx.warning, dup].filter(Boolean).join(' ');
   return out;
 }
+
+const needsToAmount = (from, to) => new Error('A transfer from ' + from.currency + ' to ' + to.currency +
+  ' needs ToAmount (the amount that arrived).');
 
 /**
  * A move to an account in ANOTHER currency keeps the number and changes what it means:
@@ -1391,6 +1420,14 @@ export async function updateTransaction(args, env) {
   const dst = hasTo(effTo) ? r.acctByName[effTo] : null;
   // createTransfer refuses this; an edit must not be the way round it.
   if (dst && acct && dst.id === acct.id) throw new Error('Account and ToAccount must differ.');
+  // Nor is it the way round the ToAmount rule: ₱500 to a peso account, pointed at a dollar
+  // account, credited $500. Now in one currency, the destination takes the Amount.
+  if (dst && args.ToAmount === undefined) {
+    const apart = curOf(acct) !== curOf(dst), dstMoved = curOf(dst) !== curOf({ currency: cur.ToCurrency });
+    if (apart && (dstMoved || (mirrored !== undefined && curOf(acct) !== curOf({ currency: cur.Currency }))))
+      throw needsToAmount(acct, dst);
+    if (!apart && dstMoved) patch.ToAmount = patch.Amount !== undefined ? patch.Amount : cur.Amount;
+  }
 
   const set = [], bind = [];
   const put = (col, v) => { set.push(col + ' = ?'); bind.push(v); };
@@ -1431,88 +1468,50 @@ export async function deleteTransaction(args, env) {
   return { status: 'success', message: 'Transaction deleted.', transaction: snapshot };
 }
 
+/**
+ * The bulk bar's three actions, and nothing else. An amount or a destination is a per-row
+ * decision (a transfer has two sides to keep in step), so it goes through
+ * updateTransaction. Nothing here can change a currency, so no rate is ever re-stamped.
+ */
+const BULK_FIELDS = ['Category', 'Account', 'Date'];
 export async function bulkUpdateTransactions(args, env) {
   const ids = (args.ids || []).map(String);
   const patch = args.patch || {};
   if (!ids.length) throw new Error('bulkUpdate requires a non-empty ids[].');
+  const fields = Object.keys(patch).filter((k) => patch[k] !== undefined);
+  if (!fields.length) throw new Error('Nothing to update.');
+  const other = fields.find((k) => !BULK_FIELDS.includes(k));
+  if (other) throw new Error('A bulk edit cannot change ' + other + '. It changes ' + BULK_FIELDS.join(', ') + '.');
+
   const r = await refs(env);
-  const nCat = patch.Category === undefined ? null : resolveCategory(r, patch.Category);
-  const nAcct = patch.Account === undefined ? null : resolveAccount(r, patch.Account);
-  const nTo = (patch.ToAccount === undefined || patch.ToAccount === '') ? null : resolveAccount(r, patch.ToAccount);
-  if (patch.Category !== undefined && !nCat) throw new Error('Unknown Category: ' + patch.Category);
-  if (patch.Account !== undefined && !nAcct) throw new Error('Unknown Account: ' + patch.Account);
-  if (patch.ToAccount !== undefined && patch.ToAccount !== '' && !nTo)
-    throw new Error('Unknown ToAccount: ' + patch.ToAccount);
-
-  const p = {};
-  TX_CLIENT_FIELDS.forEach((f) => { if (patch[f] !== undefined) p[f] = patch[f]; });
-  // Canonical names from here down — every lookup below indexes the exact-name maps.
-  if (nCat) p.Category = nCat.name;
-  if (nAcct) p.Account = nAcct.name;
-  if (nTo) p.ToAccount = nTo.name;
-  if (!Object.keys(p).length) throw new Error('Nothing to update.');
-
-  if (p.Amount !== undefined) assertNonZero('Amount', p.Amount);
-  if (p.ToAmount !== undefined && p.ToAmount !== '') assertNonZero('ToAmount', p.ToAmount);
+  const cat = patch.Category === undefined ? null : resolveCategory(r, patch.Category);
+  const acct = patch.Account === undefined ? null : resolveAccount(r, patch.Account);
+  if (patch.Category !== undefined && !cat) throw new Error('Unknown Category: ' + patch.Category);
+  if (patch.Account !== undefined && !acct) throw new Error('Unknown Account: ' + patch.Account);
 
   const found = (await env.DB.prepare(
-    'SELECT t.id, t.account_id, t.to_account_id, c.type AS type, a.currency AS currency FROM transactions t ' +
-    'JOIN categories c ON c.id = t.category_id JOIN accounts a ON a.id = t.account_id ' +
-    'WHERE t.id IN (' + list(ids.length) + ')').bind(...ids).all()).results;
-  const have = new Set(found.map((x) => x.id));
-  const skipped = ids.filter((id) => !have.has(id));
-
-  // Shape guard: reject a Category/ToAccount mismatch on ANY affected row before
-  // touching the first one (v1 did the same, per-row, off two column reads).
-  if (p.Category !== undefined || p.ToAccount !== undefined) {
-    found.forEach((row) => {
-      const type = p.Category !== undefined ? r.catByName[p.Category].type : row.type;
-      const to = p.ToAccount !== undefined ? p.ToAccount : row.to_account_id;
-      assertShape(type, hasTo(to));
-    });
-  }
-  if (p.Account !== undefined) found.forEach((row) => assertSameCurrency(r.acctByName[p.Account], row.currency, p.Amount, row.id));
-  // No row may end up a transfer to itself (createTransfer refuses one).
-  const newFrom = p.Account !== undefined ? r.acctByName[p.Account].id : null;
-  const newTo = hasTo(p.ToAccount) ? r.acctByName[p.ToAccount].id : null;
+    'SELECT t.id, t.to_account_id, a.currency AS currency FROM transactions t ' +
+    'JOIN accounts a ON a.id = t.account_id WHERE t.id IN (' + list(ids.length) + ')').bind(...ids).all()).results;
+  // Every row is checked before the first one is touched.
   found.forEach((row) => {
-    const from = newFrom || row.account_id, to = p.ToAccount !== undefined ? newTo : row.to_account_id;
-    if (to && from === to) throw new Error('Account and ToAccount must differ (row ' + row.id + ').');
+    if (cat) assertShape(cat.type, hasTo(row.to_account_id));
+    if (!acct) return;
+    assertSameCurrency(acct, row.currency, undefined, row.id);
+    if (row.to_account_id === acct.id) throw new Error('Account and ToAccount must differ (row ' + row.id + ').');
   });
 
   const set = [], bind = [];
   const put = (col, v) => { set.push(col + ' = ?'); bind.push(v); };
-  if (p.Date !== undefined) put('date', parseDate(p.Date));
-  if (p.Period !== undefined) put('period', parsePeriod(p.Period) || null);
-  if (p.Category !== undefined) put('category_id', r.catByName[p.Category].id);
-  if (p.Description !== undefined) put('description', p.Description || '');
-  if (p.Account !== undefined) put('account_id', r.acctByName[p.Account].id);
-  if (p.Amount !== undefined) put('amount_u', toU(p.Amount));
-  if (p.ToAccount !== undefined) put('to_account_id', hasTo(p.ToAccount) ? r.acctByName[p.ToAccount].id : null);
-  if (p.ToAmount !== undefined) put('to_amount_u', p.ToAmount === '' ? null : toU(p.ToAmount));
-  const acct = p.Account !== undefined ? r.acctByName[p.Account] : null;
-  if (patch.ExchangeRate !== undefined) {
-    // ponytail: an explicit rate goes on every row, resolved against the new account's
-    // currency (or none) — no UI path sends one; it is here for the API's sake.
-    const fx = await resolveRate(env, acct ? acct.currency : '', patch.ExchangeRate);
-    put('fx_rate', fx.blank ? null : fx.rate);
-  } else if (acct) {
-    // A reassign re-stamps ONLY the rows whose currency changes. The rest keep their
-    // rate: moving old dollar rows between two dollar accounts used to put today's rate
-    // on all of them. SQLite evaluates every SET expression against the OLD row, so the
-    // subquery reads the account the row is leaving.
-    const fx = await resolveRate(env, acct.currency);
-    set.push('fx_rate = CASE WHEN UPPER((SELECT currency FROM accounts WHERE id = transactions.account_id)) = ? ' +
-             'THEN fx_rate ELSE ? END');
-    bind.push(curOf(acct), fx.blank ? null : fx.rate);
-  }
-
-  const targets = [...have];
+  if (cat) put('category_id', cat.id);
+  if (acct) put('account_id', acct.id);
+  if (patch.Date !== undefined) put('date', parseDate(patch.Date));
+  const targets = found.map((x) => x.id);
   if (targets.length) {
     await env.DB.prepare('UPDATE transactions SET ' + set.join(', ') + ' WHERE id IN (' + list(targets.length) + ')')
         .bind(...bind, ...targets).run();
   }
-  return { status: 'success', message: 'Bulk update complete.', updated: targets.length, skipped };
+  return { status: 'success', message: 'Bulk update complete.', updated: targets.length,
+           skipped: ids.filter((id) => !targets.includes(id)) };
 }
 
 export async function bulkDeleteTransactions(args, env) {
@@ -1526,6 +1525,13 @@ export async function bulkDeleteTransactions(args, env) {
   }
   return { status: 'success', message: 'Bulk delete complete.', deleted: found.length,
            skipped: ids.filter((id) => !have.has(id)) };
+}
+
+/** A typed number, thousands separators allowed. Throws on anything else: NaN reaches D1 as null. */
+function typedNum(label, v) {
+  const n = Number(String(v).replace(/,/g, ''));
+  if (isNaN(n)) throw new Error(label + ' must be a number, not "' + v + '".');
+  return n;
 }
 
 // ── accounts ─────────────────────────────────────────────────────────────────
@@ -1548,8 +1554,7 @@ export async function updateAccount(args, env) {
     const [col, kind] = ACCOUNT_EDITABLE[field];
     const raw = args[field];
     let v;
-    if (kind === 'money') v = (raw === '' || raw === null) ? null : toU(raw);
-    else if (kind === 'num') v = (raw === '' || raw === null) ? null : Number(raw);
+    if (kind !== 'text') v = (raw === '' || raw === null) ? null : kind === 'money' ? toU(typedNum(field, raw)) : typedNum(field, raw);
     else v = raw === null ? '' : String(raw);
     set.push(col + ' = ?'); bind.push(v);
   });
@@ -1654,17 +1659,12 @@ export async function listTable(args, env) {
  * columns declared numeric are stripped, so a description with commas in it is safe.
  */
 function coerceCell(t, col, value) {
-  const num = () => {
-    const n = Number(String(value).replace(/,/g, ''));
-    if (isNaN(n)) throw new Error(col + ' must be a number, not "' + value + '".');
-    return n;
-  };
   // Money cells take the same thousands separator. toU("1,000") is NaN, and D1 sends NaN
   // as null: a typed credit limit or recurring amount was silently CLEARED under a
   // "Saved" toast (bug audit, 2026-09-23).
-  if (moneyCols(t).indexOf(col) !== -1) return (value === '' || value == null) ? null : toU(num());
+  if (moneyCols(t).indexOf(col) !== -1) return (value === '' || value == null) ? null : toU(typedNum(col, value));
   if (value === '') return null;
-  if ((t.num || []).indexOf(col) !== -1 && value != null) return num();
+  if ((t.num || []).indexOf(col) !== -1 && value != null) return typedNum(col, value);
   return value;
 }
 
@@ -1737,8 +1737,8 @@ export async function deleteTableRow(args, env) {
 }
 
 /**
- * Every table as raw JSON — backup layer 1 (the nightly GAS pull into a spreadsheet)
- * and the admin screen's CSV download. Raw means micros as stored: a backup is for
+ * Every table as raw JSON — backup layer 1 (the nightly GAS pull onto Drive, which
+ * migrate/restore.js loads back) and the admin screen's CSV download. Raw means micros as stored: a backup is for
  * fidelity, not for reading.
  *
  * Named getExportAll rather than the plan's `exportAll` because the get…/list… prefix

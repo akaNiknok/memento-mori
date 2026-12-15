@@ -23,7 +23,7 @@
 import { verify } from './oauth.js';
 import { getDashboard, getAccounts, getBudgets, getInvestments, getDebts, getCategories, listTransactions } from './api.js';
 
-// A `pattern` is checked before the handler runs, so a malformed filter is an error and
+// A `pattern` or `enum` is checked before the handler runs, so a malformed filter is an error and
 // never a silent empty result ("Sep 2026" matched no rows and read as zero spend).
 const MONTH = { type: 'string', pattern: '^\\d{4}-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)$',
   description: "Month key 'yyyy-MMM', e.g. '2026-Sep'. Omit for the current Manila month." };
@@ -68,8 +68,8 @@ export const TOOLS = {
   },
   list_transactions: {
     fn: listTransactions,
-    description: 'Search the ledger, newest first. `total` and `net` (income - expense) cover the ' +
-      'whole filtered set, not just the page. Page with offset.',
+    description: 'Search the ledger, newest first. `total`, `net` (income - expense) and `moved` ' +
+      '(absolute sum, transfers included) cover the whole filtered set, not just the page. Page with offset.',
     props: {
       month: MONTH,
       date: DATE(', one day.'), from: DATE(', inclusive.'), to: DATE(', inclusive.'),
@@ -134,6 +134,8 @@ export async function mcp(request, env, open) {
       for (const k of Object.keys(t.props)) if (p.arguments && p.arguments[k] != null) args[k] = p.arguments[k];
       const bad = Object.keys(args).find((k) => t.props[k].pattern && !new RegExp(t.props[k].pattern).test(String(args[k])));
       if (bad) return reply(msg.id, { isError: true, content: [{ type: 'text', text: `${bad} must match ${t.props[bad].pattern}` }] });
+      const off = Object.keys(args).find((k) => t.props[k].enum && !t.props[k].enum.includes(args[k]));
+      if (off) return reply(msg.id, { isError: true, content: [{ type: 'text', text: `${off} must be one of ${t.props[off].enum.join(', ')}` }] });
       if (t.fn === listTransactions) args.limit = Math.min(MAX_TX, Number(args.limit) || 100);
       console.log('mcp ' + p.name + ' ' + JSON.stringify(args));   // the audit log: Workers Logs keeps it, `npm run tail` shows it live
       try {
